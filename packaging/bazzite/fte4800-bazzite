@@ -325,7 +325,7 @@ build_libfprint() {
           echo "patched libfprint $f differs from canonical source" >&2; exit 1; }
       done
       meson setup build --prefix=/usr -Ddoc=false -Ddrivers=fte4800
-      ninja -C build
+      ninja -C build -v
       install -m0755 build/libfprint/libfprint-2.so.2.0.0 /out/
       echo "$ver" > /out/libfprint-version
     '
