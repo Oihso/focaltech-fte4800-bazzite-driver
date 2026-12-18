@@ -12,6 +12,6 @@ jobs:
       - name: Run repository tests
         run: tests/run-tests.sh
       - name: Shell syntax
-        run: bash -n install/*.sh tests/run-tests.sh tools/*.sh
+        run: bash -n install/*.sh tests/run-tests.sh tools/*.sh packaging/bazzite/fte4800-bazzite
       - name: Check whitespace
         run: git diff --check

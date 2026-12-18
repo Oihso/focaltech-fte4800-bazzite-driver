@@ -1,0 +1,184 @@
+# Bazzite (Fedora Atomic) installation
+
+This page covers Bazzite 45 (KDE, `bazzite` / `bazzite-dx`, Fedora 45 Kinoite
+base). It should also work on other Fedora Atomic / Universal Blue images
+(Aurora, Bluefin, Silverblue, Kinoite).
+
+The Arch package (`packaging/arch/`) can't be used here because Bazzite is
+image-based:
+
+| Arch package does | Problem on Bazzite | What `packaging/bazzite/` does instead |
+|---|---|---|
+| Installs into `/usr/lib`, `/usr/src` | `/usr` is read-only (ostree) | Installs into `/usr/local` (really `/var/usrlocal`), `/var/lib`, `/etc` |
+| DKMS builds `focal_spi` | No DKMS, compiler or matching `kernel-devel` on the host | Builds in a throw-away `fedora:45` **podman** container, using `kernel-devel` for the exact Bazzite kernel (taken from the Universal Blue akmods image) |
+| `modprobe` from `/lib/modules` | `/lib/modules` is read-only | `fte4800-kmod.service` loads the module with `insmod` from `/var/lib/focaltech-fte4800/kmod/<kernel>/` |
+| Unsigned module | Secure Boot (kernel lockdown) blocks unsigned modules | Signs the module with your own MOK key, which you enroll once |
+| DKMS rebuild hook | Bazzite updates the kernel often | When the new kernel has no module, it's rebuilt automatically at boot (`fte4800-kmod-rebuild.service`) |
+| `LD_LIBRARY_PATH` drop-in for fprintd | Ignored: fprintd runs confined by SELinux (`fprintd_t`), so glibc runs it in secure-execution mode | The drop-in bind-mounts the private libfprint over `/usr/lib64/libfprint-2.so.2`, only inside fprintd's own mount namespace |
+| — | SELinux blocks fprintd from opening `/dev/focal_moh_spi` (labelled `device_t`) and from running the vendor engine mapped from a memfd | Ships the `fte4800` SELinux module (`packaging/bazzite/fte4800.cil`) |
+
+The system `fprintd`, `fprintd-pam` and libfprint RPMs are **not** changed.
+Nothing gets layered with `rpm-ostree`.
+
+## Requirements
+
+* An Infinix ZERO BOOK 13 (or another machine with ACPI device `FTE4800`).
+  Check with `ls /sys/bus/acpi/devices/ | grep FTE4800`.
+* An internet connection during install and after kernel updates. The tool
+  downloads `fedora:45`, the akmods image (for `kernel-devel`), libfprint
+  from freedesktop GitLab, and the FocalTech driver CAB from the Microsoft
+  Update Catalog. The CAB and the DLL are checked against the SHA-256 values
+  pinned in `packaging/arch/PKGBUILD`.
+* About 3 GB of free space in `/var` for container images during the build.
+* `fprintd` and `fprintd-pam`, which Bazzite includes. Check with
+  `rpm -q fprintd fprintd-pam`. If they're missing:
+  `rpm-ostree install fprintd fprintd-pam && systemctl reboot`.
+
+## 1. Get the source
+
+Open Konsole on the host, not inside a distrobox:
+
+```bash
+git clone https://github.com/Oihso/focaltech-fte4800-linux-driver.git
+cd focaltech-fte4800-linux-driver
+```
+
+## 2. Install
+
+```bash
+sudo ./packaging/bazzite/fte4800-bazzite install
+```
+
+The install command:
+
+1. Checks the Secure Boot state. If Secure Boot is on, it creates a signing
+   key in `/etc/focaltech-fte4800/mok/` and runs `mokutil --import`. **You'll
+   be asked to choose a one-time password.**
+2. Builds the patched libfprint and pulls the vendor DLL into
+   `/usr/local/lib/focaltech-fte4800/`.
+3. Builds and signs `focal_spi.ko` for the running kernel. If an update is
+   already staged, it also builds for that kernel.
+4. Installs the udev rule, the SELinux module, the systemd units and the
+   fprintd drop-in, then enables `fte4800-kmod.service`.
+
+The first run takes several minutes because of the container downloads.
+
+### 2a. Secure Boot only: enroll the key (one time)
+
+If the installer says the key still has to be enrolled:
+
+1. `systemctl reboot`
+2. A blue **MokManager** screen appears. Choose **Enroll MOK → Continue →
+   Yes**, type the password from step 2, then **Reboot**.
+3. After boot the module loads by itself.
+
+> Bazzite may already have the Universal Blue key enrolled. That's fine: your
+> key is added next to it.
+
+## 3. Check
+
+```bash
+sudo fte4800-bazzite status
+```
+
+You should see `Module loaded: yes`, a device node labelled
+`fte4800_device_t`, and `fprintd binds:` listing the private libfprint.
+Then:
+
+```bash
+fprintd-list "$USER"        # should show the FTE4800 device
+```
+
+## 4. Enroll a finger and turn on fingerprint auth
+
+* GUI: **System Settings → Users → (your user) → Configure Fingerprint
+  Authentication**.
+* CLI: `fprintd-enroll` (touch the sensor repeatedly), then `fprintd-verify`.
+
+PAM: Fedora manages PAM with `authselect`. Check `authselect current`. If
+`with-fingerprint` isn't listed:
+
+```bash
+sudo authselect enable-feature with-fingerprint
+sudo authselect apply-changes
+```
+
+This enables fingerprint for `sudo`, polkit and the SDDM / KDE lock screen.
+Password login still works as a fallback. As on any distro, a fingerprint
+login can't unlock a password-protected KWallet.
+
+## Updates
+
+* **Bazzite updates (`ujust update`, automatic updates):** after you reboot
+  into a new kernel, `fte4800-kmod.service` notices the module is missing and
+  starts `fte4800-kmod-rebuild.service`. It needs network and a few minutes.
+  The sensor works again once it finishes and fprintd restarts. To build
+  before rebooting:
+
+  ```bash
+  sudo fte4800-bazzite build-kmod --staged
+  ```
+
+* **Driver updates:** `git pull`, then rerun
+  `sudo ./packaging/bazzite/fte4800-bazzite install`.
+* **Rollback (`rpm-ostree rollback`):** modules for kernels that still exist
+  in a deployment are kept, so rolling back works without a rebuild.
+
+## Configuration
+
+`/etc/focaltech-fte4800/config` (environment variables override it):
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `AUTO_REBUILD` | `1` | Rebuild at boot when the kernel changed |
+| `LIBFPRINT_VERSION` | `auto` | Upstream libfprint tag to patch. `auto` = the host's libfprint version, falling back to the PKGBUILD pin |
+| `AKMODS_IMAGE` | `ghcr.io/ublue-os/akmods` | Where to find `kernel-devel` for Bazzite kernels |
+| `KERNEL_DEVEL_RPM` | empty | Path or URL of `kernel-devel-$(uname -r).rpm`, if automatic lookup fails |
+| `FEDORA_IMAGE` | `registry.fedoraproject.org/fedora:<VERSION_ID>` | Build container |
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `kernel-devel for <krel> is not available` | Find `kernel-devel-$(uname -r).rpm` (Bazzite/OGC kernel release assets or akmods image) and run `sudo KERNEL_DEVEL_RPM=/path/to.rpm fte4800-bazzite rebuild` |
+| `insmod ... Key was rejected by service` / `Required key not available` | Key not enrolled: `sudo fte4800-bazzite mok-enroll`, reboot, finish MokManager |
+| `Module loaded: NO` after update | `systemctl status fte4800-kmod-rebuild.service`, `journalctl -u fte4800-kmod-rebuild -b` |
+| No `/dev/focal_moh_spi` while module is loaded | `sudo dmesg \| grep -i focal` (ACPI/GPIO probe errors) |
+| `fprintd-list` shows no device | `journalctl -u fprintd -b`; `sudo fte4800-bazzite selinux-debug` |
+| `undefined symbol` during install | Host fprintd is newer than the patched libfprint; set `LIBFPRINT_VERSION` to the host version (`rpm -q libfprint`) and rebase the patch |
+| SELinux denials | `sudo fte4800-bazzite selinux-debug`. For diagnosis only, `sudo fte4800-bazzite selinux-permissive on` makes just `fprintd_t` permissive; please report the logged denials so `fte4800.cil` can be extended, then turn it `off` again |
+
+Verbose fprintd log (same sandbox and SELinux domain as normal use):
+
+```bash
+sudo mkdir -p /etc/systemd/system/fprintd.service.d
+printf '[Service]\nEnvironment=G_MESSAGES_DEBUG=all\n' | sudo tee /etc/systemd/system/fprintd.service.d/99-debug.conf
+sudo systemctl daemon-reload && sudo systemctl restart fprintd
+fprintd-list "$USER"; journalctl -u fprintd -b --no-pager | tail -n 100
+# when done:
+sudo rm /etc/systemd/system/fprintd.service.d/99-debug.conf && sudo systemctl daemon-reload && sudo systemctl restart fprintd
+```
+
+## Uninstall
+
+```bash
+sudo fte4800-bazzite uninstall           # keeps /etc/focaltech-fte4800 (signing key)
+sudo fte4800-bazzite uninstall --purge   # also requests MOK removal and deletes the key
+```
+
+Enrolled prints in `/var/lib/fprint` aren't removed. Use
+`fprintd-delete "$USER"` first if you want them gone.
+
+## Installed files
+
+    /usr/local/sbin/fte4800-bazzite
+    /usr/local/lib/focaltech-fte4800/lib/libfprint-2.so.2.0.0
+    /usr/local/lib/focaltech-fte4800/ftWbioEngineAdapter.dll
+    /usr/local/src/focaltech-fte4800/            (sources for rebuilds)
+    /var/lib/focaltech-fte4800/kmod/<kernel>/focal_spi.ko
+    /etc/focaltech-fte4800/{config,mok/}
+    /etc/udev/rules.d/70-focal-spi.rules
+    /etc/systemd/system/fte4800-kmod.service
+    /etc/systemd/system/fte4800-kmod-rebuild.service
+    /etc/systemd/system/fprintd.service.d/00-fte4800.conf
+    SELinux module "fte4800"

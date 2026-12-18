@@ -150,6 +150,21 @@ The project does not claim redistribution rights for the proprietary DLL.
 Builds therefore obtain it directly from the vendor's published Windows driver
 package rather than committing the binary to this repository.
 
+## Bazzite / Fedora Atomic installation
+
+Bazzite (and other image-based Fedora Atomic systems) cannot use the Arch
+package: `/usr` is read-only, there is no DKMS, SELinux is enforcing and
+Secure Boot is common. Use the dedicated helper instead:
+
+    git clone https://github.com/Oihso/focaltech-fte4800-linux-driver.git
+    cd focaltech-fte4800-linux-driver
+    sudo ./packaging/bazzite/fte4800-bazzite install
+
+It builds the kernel module and libfprint in Fedora containers, signs the
+module for Secure Boot, installs only into /usr/local, /var and /etc, and
+rebuilds automatically after kernel updates. Full instructions:
+[docs/bazzite.md](docs/bazzite.md).
+
 ## Updating libfprint
 
 Do not pin to the historical project development commit.

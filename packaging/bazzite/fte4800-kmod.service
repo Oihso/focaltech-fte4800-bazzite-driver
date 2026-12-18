@@ -1,0 +1,13 @@
+[Unit]
+Description=Load FocalTech FTE4800 SPI transport (focal_spi)
+Documentation=file:///usr/local/src/focaltech-fte4800/docs/bazzite.md
+After=local-fs.target systemd-udevd.service
+Before=fprintd.service display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/fte4800-bazzite load
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,622 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# FocalTech FTE4800 / FT9368 fingerprint stack for Bazzite (Fedora Atomic).
+#
+# Bazzite's /usr is a read-only ostree image, there is no DKMS, no compiler and
+# usually no kernel-devel on the host, SELinux is enforcing and Secure Boot is
+# common. This helper therefore:
+#
+#   * builds focal_spi.ko and the patched libfprint inside throw-away Fedora
+#     containers (podman), using the kernel-devel that matches `uname -r`;
+#   * installs only into writable locations:
+#       /usr/local (= /var/usrlocal)  private libfprint, vendor DLL, sources
+#       /var/lib/focaltech-fte4800     per-kernel signed focal_spi.ko
+#       /etc                           udev rule, systemd units, fprintd drop-in
+#   * signs the module with a local MOK when a signing key exists;
+#   * loads the module at boot with a systemd unit and rebuilds it
+#     automatically after a Bazzite kernel update;
+#   * makes the stock fprintd use the private libfprint through a mount-
+#     namespace bind mount (LD_LIBRARY_PATH is ignored for SELinux-confined
+#     services because of AT_SECURE).
+#
+# Usage: sudo fte4800-bazzite <command>   (see `fte4800-bazzite help`)
+
+set -euo pipefail
+
+PKG=focaltech-fte4800
+PREFIX=/usr/local
+LIBDIR=${PREFIX}/lib/${PKG}
+SRCDIR=${PREFIX}/src/${PKG}
+BINPATH=${PREFIX}/sbin/fte4800-bazzite
+STATE=/var/lib/${PKG}
+CONF_DIR=/etc/${PKG}
+MOK_DIR=${CONF_DIR}/mok
+CONFIG=${CONF_DIR}/config
+UNIT_DIR=/etc/systemd/system
+DROPIN_DIR=${UNIT_DIR}/fprintd.service.d
+UDEV_RULE=/etc/udev/rules.d/70-focal-spi.rules
+DEVNODE=/dev/focal_moh_spi
+ACPI_DEV=/sys/bus/acpi/devices/FTE4800:00
+SELINUX_MODULE=fte4800
+SELINUX_PERMISSIVE_MODULE=fte4800-permissive
+
+# ---------------------------------------------------------------------------
+# Settings. Precedence: environment > /etc/focaltech-fte4800/config > defaults
+# ---------------------------------------------------------------------------
+SETTINGS=(AUTO_REBUILD LIBFPRINT_VERSION AKMODS_IMAGE KERNEL_DEVEL_RPM FEDORA_IMAGE)
+for _v in "${SETTINGS[@]}"; do
+  if [[ -n ${!_v:-} ]]; then declare "_env_${_v}=${!_v}"; fi
+done
+AUTO_REBUILD=1
+# "auto" = same upstream version as the host's libfprint RPM, falling back to
+# the version pinned in packaging/arch/PKGBUILD if the patch does not apply.
+LIBFPRINT_VERSION=auto
+AKMODS_IMAGE=ghcr.io/ublue-os/akmods
+KERNEL_DEVEL_RPM=
+FEDORA_IMAGE=
+
+# shellcheck disable=SC1090
+if [[ -r ${CONFIG} ]]; then . "${CONFIG}"; fi
+for _v in "${SETTINGS[@]}"; do
+  _e="_env_${_v}"
+  if [[ -n ${!_e:-} ]]; then declare "${_v}=${!_e}"; fi
+done
+unset _v _e
+
+log()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33mWARNING:\033[0m %s\n' "$*" >&2; }
+die()  { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
+
+need_root() { [[ ${EUID} -eq 0 ]] || die "run this command with sudo"; }
+
+# Temporary build directories, removed when the script exits.
+CLEANUP=()
+cleanup() { if [[ ${#CLEANUP[@]} -gt 0 ]]; then rm -rf "${CLEANUP[@]}"; fi; }
+trap cleanup EXIT
+
+# Source tree: the repository checkout when run from it, otherwise the copy
+# staged under /usr/local/src at install time (needed for kernel rebuilds).
+script_dir=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+if [[ -f ${script_dir}/../../focal_spi.c ]]; then
+  SRC=$(cd "${script_dir}/../.." && pwd)
+else
+  SRC=${SRCDIR}
+fi
+
+pkgbuild_var() {
+  sed -n "s/^$1='\(.*\)'\$/\1/p" "${SRC}/packaging/arch/PKGBUILD"
+}
+
+fedora_image() {
+  if [[ -n ${FEDORA_IMAGE} ]]; then
+    echo "${FEDORA_IMAGE}"
+  else
+    # shellcheck disable=SC1091
+    echo "registry.fedoraproject.org/fedora:$(. /etc/os-release && echo "${VERSION_ID}")"
+  fi
+}
+
+podman_run() {
+  # label=disable: we bind-mount host paths (sources, /etc keys) read-only and
+  # do not want podman to relabel them.
+  podman run --rm --security-opt label=disable "$@"
+}
+
+secure_boot_enabled() {
+  command -v mokutil >/dev/null && mokutil --sb-state 2>/dev/null | grep -qi 'SecureBoot enabled'
+}
+
+# ---------------------------------------------------------------------------
+# Kernel-devel discovery
+# ---------------------------------------------------------------------------
+
+# Prints the kernel release of the staged (pending reboot) deployment, if any.
+staged_kernel() {
+  rpm-ostree status --json 2>/dev/null | python3 -c '
+import json, os, sys
+d = json.load(sys.stdin)
+for dep in d.get("deployments", []):
+    if dep.get("staged"):
+        root = "/ostree/deploy/%s/deploy/%s.%d/usr/lib/modules" % (
+            dep["osname"], dep["checksum"], dep.get("serial", 0))
+        if os.path.isdir(root):
+            for k in sorted(os.listdir(root)):
+                if os.path.isfile(os.path.join(root, k, "vmlinuz")):
+                    print(k)
+                    break
+        break
+'
+}
+
+# Fills $1 (a directory) with kernel-devel.rpm for kernel release $2, unless a
+# usable /usr/src/kernels/<krel> already exists on the host.
+fetch_kernel_devel() {
+  local out=$1 krel=$2 base=${2%.*}
+  mkdir -p "${out}"
+
+  if [[ -f /usr/src/kernels/${krel}/Makefile ]]; then
+    log "Using host kernel-devel tree /usr/src/kernels/${krel}"
+    return 0
+  fi
+
+  if [[ -n ${KERNEL_DEVEL_RPM} ]]; then
+    log "Using KERNEL_DEVEL_RPM=${KERNEL_DEVEL_RPM}"
+    if [[ ${KERNEL_DEVEL_RPM} == http* ]]; then
+      curl -fL --retry 3 -o "${out}/kernel-devel.rpm" "${KERNEL_DEVEL_RPM}"
+    else
+      cp -f "${KERNEL_DEVEL_RPM}" "${out}/kernel-devel.rpm"
+    fi
+    return 0
+  fi
+
+  # 1. Universal Blue akmods images cache the exact kernel RPMs, including
+  #    kernel-devel, for every kernel flavor Bazzite ships (ogc, ogc-lts, ...).
+  local fedora tags=() tag img cid
+  # shellcheck disable=SC1091
+  fedora=$(. /etc/os-release && echo "${VERSION_ID}")
+  log "Looking for kernel-devel-${krel} in ${AKMODS_IMAGE} ..."
+  if command -v skopeo >/dev/null; then
+    # Kernel-version tags look like "<flavor>-<fedora>-<kernel release>".
+    mapfile -t tags < <(skopeo list-tags "docker://${AKMODS_IMAGE}" 2>/dev/null \
+      | python3 -c 'import json,sys; print("\n".join(json.load(sys.stdin).get("Tags", [])))' \
+      | grep -F -- "${base}" || true)
+  fi
+  case ${krel} in
+    *ogc*) tags+=("ogc-${fedora}" "ogc-lts-${fedora}" "lts-${fedora}") ;;
+    *)     tags+=("main-${fedora}" "coreos-stable-${fedora}") ;;
+  esac
+  for tag in "${tags[@]}"; do
+    img="${AKMODS_IMAGE}:${tag}"
+    podman pull -q "${img}" >/dev/null 2>&1 || continue
+    cid=$(podman create "${img}" /none 2>/dev/null) || continue
+    podman export "${cid}" | tar -xf - -C "${out}" --wildcards --no-anchored \
+      --transform 's|.*/||' "kernel-devel-${krel}.rpm" 2>/dev/null || true
+    podman rm -f "${cid}" >/dev/null 2>&1 || true
+    if [[ -f ${out}/kernel-devel-${krel}.rpm ]]; then
+      mv -f "${out}/kernel-devel-${krel}.rpm" "${out}/kernel-devel.rpm"
+      log "Found kernel-devel-${krel} in ${img}"
+      return 0
+    fi
+  done
+
+  # 2. Older Bazzite kernels were published as GitHub releases.
+  if [[ ${krel} == *ba* ]]; then
+    local ver=${base%.fc*}
+    if curl -fsL --retry 2 -o "${out}/kernel-devel.rpm" \
+        "https://github.com/bazzite-org/kernel-bazzite/releases/download/${ver}/kernel-devel-${krel}.rpm"; then
+      log "Found kernel-devel-${krel} in bazzite-org/kernel-bazzite releases"
+      return 0
+    fi
+  fi
+
+  # 3. Stock Fedora kernels: let dnf inside the build container resolve it.
+  warn "kernel-devel-${krel} not found in akmods images; will try the Fedora repositories."
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Build steps
+# ---------------------------------------------------------------------------
+
+build_kmod() {
+  need_root
+  local krel=${1:-$(uname -r)}
+  local work out kdev_mount=() mok_mount=()
+  work=$(mktemp -d /var/tmp/fte4800-kmod.XXXXXX)
+  CLEANUP+=("${work}")
+  out=${STATE}/kmod/${krel}
+
+  fetch_kernel_devel "${work}/kdev" "${krel}"
+  if [[ -d /usr/src/kernels/${krel} ]]; then
+    kdev_mount=(-v "/usr/src/kernels/${krel}:/usr/src/kernels/${krel}:ro")
+  fi
+  if [[ -f ${MOK_DIR}/MOK.priv && -f ${MOK_DIR}/MOK.der ]]; then
+    mok_mount=(-v "${MOK_DIR}:/mok:ro")
+  elif secure_boot_enabled; then
+    die "Secure Boot is enabled but no signing key exists. Run: sudo $0 mok-enroll"
+  fi
+
+  mkdir -p "${work}/out"
+  log "Building focal_spi.ko for ${krel} in $(fedora_image) ..."
+  podman_run \
+    -v "${SRC}:/src:ro" \
+    -v "${work}/kdev:/kdev:ro" \
+    -v "${work}/out:/out" \
+    "${kdev_mount[@]}" "${mok_mount[@]}" \
+    -e KREL="${krel}" \
+    "$(fedora_image)" bash -euo pipefail -c '
+      dnf -y -q install gcc make elfutils-libelf-devel openssl dwarves bc kmod >/dev/null
+      if [ -f /kdev/kernel-devel.rpm ]; then
+        rpm -i --nodeps --noscripts --nosignature /kdev/kernel-devel.rpm
+      elif [ ! -d /usr/src/kernels/$KREL ]; then
+        dnf -y -q install "kernel-devel-uname-r = $KREL" >/dev/null || {
+          echo "kernel-devel for $KREL is not available." >&2
+          echo "Set KERNEL_DEVEL_RPM=/path/or/url/kernel-devel-$KREL.rpm and retry." >&2
+          exit 1; }
+      fi
+      KDIR=/usr/src/kernels/$KREL
+      mk=()
+      if grep -q "^CONFIG_CC_IS_CLANG=y" "$KDIR/.config"; then
+        dnf -y -q install clang lld llvm >/dev/null
+        mk+=(LLVM=1)
+      fi
+      mkdir /build
+      cp -r /src/focal_spi.c /src/Makefile /src/protocol /build/
+      make -C "$KDIR" M=/build "${mk[@]}" modules
+      if [ -f /mok/MOK.priv ]; then
+        "$KDIR/scripts/sign-file" sha256 /mok/MOK.priv /mok/MOK.der /build/focal_spi.ko
+        echo "focal_spi.ko signed with local MOK"
+      fi
+      install -m0644 /build/focal_spi.ko /out/focal_spi.ko
+    '
+
+  local vermagic
+  vermagic=$(modinfo -F vermagic "${work}/out/focal_spi.ko" | awk "{print \$1}")
+  [[ ${vermagic} == "${krel}" ]] || die "built module vermagic ${vermagic} != ${krel}"
+  install -d -m0755 "${out}"
+  install -m0644 "${work}/out/focal_spi.ko" "${out}/focal_spi.ko"
+  restorecon -RF "${STATE}" 2>/dev/null || true
+  log "Installed ${out}/focal_spi.ko"
+
+  # Drop modules for kernels that no longer exist in any deployment.
+  local d k
+  for d in "${STATE}"/kmod/*/; do
+    k=$(basename "${d}")
+    [[ ${k} == "$(uname -r)" || ${k} == "${krel}" ]] && continue
+    compgen -G "/ostree/deploy/*/deploy/*/usr/lib/modules/${k}" >/dev/null || rm -rf "${d}"
+  done
+}
+
+build_libfprint() {
+  need_root
+  local work host_ver pinned want
+  work=$(mktemp -d /var/tmp/fte4800-libfprint.XXXXXX)
+  CLEANUP+=("${work}")
+
+  pinned=$(pkgbuild_var _libfprint_version)
+  host_ver=$(rpm -q --qf '%{VERSION}' libfprint 2>/dev/null || true)
+  want=${LIBFPRINT_VERSION}
+  [[ ${want} == auto ]] && want=${host_ver:-${pinned}}
+
+  log "Building patched libfprint (want v${want}, fallback v${pinned}) in $(fedora_image) ..."
+  mkdir -p "${work}/out"
+  podman_run \
+    -v "${SRC}:/src:ro" \
+    -v "${work}/out:/out" \
+    -e WANT="${want}" -e PINNED="${pinned}" \
+    -e CAB_URL="$(pkgbuild_var _vendor_cab_url)" \
+    -e CAB_SHA="$(pkgbuild_var _vendor_cab_sha256)" \
+    -e DLL_SHA="$(pkgbuild_var _vendor_sha256)" \
+    "$(fedora_image)" bash -euo pipefail -c '
+      dnf -y -q install git gcc meson ninja-build pkgconf-pkg-config patch diffutils \
+        cabextract curl glib2-devel libgusb-devel libgudev-devel pixman-devel \
+        openssl-devel cairo-devel gobject-introspection-devel systemd-devel \
+        gtk-doc python3-cairo python3-gobject >/dev/null
+      mkdir /b && cd /b
+
+      # Vendor engine: fetched from the Microsoft Update Catalog, hash-pinned.
+      curl -fsSL --retry 3 -o v.cab "$CAB_URL"
+      echo "$CAB_SHA  v.cab" | sha256sum -c -
+      cabextract -q -d vendor v.cab
+      dll=$(find vendor -iname ftWbioEngineAdapter.dll | head -n1)
+      [ -n "$dll" ] || { echo "ftWbioEngineAdapter.dll missing from CAB" >&2; exit 1; }
+      echo "$DLL_SHA  $dll" | sha256sum -c -
+      install -m0644 "$dll" /out/ftWbioEngineAdapter.dll
+
+      patchfile=/src/libfprint-patches/0001-native-fte4800-ft9368-driver.patch
+      try() {
+        rm -rf libfprint
+        git clone -q --depth 1 --branch "v$1" \
+          https://gitlab.freedesktop.org/libfprint/libfprint.git libfprint || return 1
+        (cd libfprint && patch -p1 --dry-run -s < "$patchfile" >/dev/null) || return 1
+      }
+      if try "$WANT"; then ver=$WANT
+      elif [ "$WANT" != "$PINNED" ] && try "$PINNED"; then
+        echo "WARNING: patch does not apply to v$WANT, using pinned v$PINNED" >&2
+        ver=$PINNED
+      else
+        echo "Cannot apply the FTE4800 patch to libfprint v$WANT or v$PINNED" >&2; exit 1
+      fi
+      cd libfprint
+      patch -p1 -s < "$patchfile"
+      for f in fte4800.c vendor-engine.c vendor-engine.h; do
+        cmp -s "/src/libfprint/drivers/$f" "libfprint/drivers/$f" || {
+          echo "patched libfprint $f differs from canonical source" >&2; exit 1; }
+      done
+      meson setup build --prefix=/usr -Ddoc=false -Ddrivers=fte4800 >/dev/null
+      ninja -C build
+      install -m0755 build/libfprint/libfprint-2.so.2.0.0 /out/
+      echo "$ver" > /out/libfprint-version
+    '
+
+  install -d -m0755 "${LIBDIR}/lib"
+  install -m0755 "${work}/out/libfprint-2.so.2.0.0" "${LIBDIR}/lib/libfprint-2.so.2.0.0"
+  ln -sfn libfprint-2.so.2.0.0 "${LIBDIR}/lib/libfprint-2.so.2"
+  ln -sfn libfprint-2.so.2 "${LIBDIR}/lib/libfprint-2.so"
+  install -m0644 "${work}/out/ftWbioEngineAdapter.dll" "${LIBDIR}/ftWbioEngineAdapter.dll"
+  install -m0644 "${work}/out/libfprint-version" "${LIBDIR}/libfprint-version"
+  restorecon -RF "${LIBDIR}" 2>/dev/null || true
+  log "Installed private libfprint v$(cat "${LIBDIR}/libfprint-version") into ${LIBDIR}"
+
+  # The stock fprintd must resolve every symbol against our build.
+  local fprintd_bin
+  fprintd_bin=$(systemctl show -P ExecStart fprintd.service 2>/dev/null \
+    | sed -n 's/.*path=\([^ ;]*\).*/\1/p')
+  fprintd_bin=${fprintd_bin:-/usr/libexec/fprintd}
+  if LD_LIBRARY_PATH=${LIBDIR}/lib ldd -r "${fprintd_bin}" 2>&1 | grep -q 'undefined symbol'; then
+    LD_LIBRARY_PATH=${LIBDIR}/lib ldd -r "${fprintd_bin}" 2>&1 | grep 'undefined symbol' >&2
+    die "host fprintd needs symbols missing from libfprint v$(cat "${LIBDIR}/libfprint-version"); set LIBFPRINT_VERSION in ${CONFIG}"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Install / runtime
+# ---------------------------------------------------------------------------
+
+stage_sources() {
+  [[ ${SRC} == "${SRCDIR}" ]] && return 0
+  log "Staging sources in ${SRCDIR} (used for rebuilds after kernel updates)"
+  rm -rf "${SRCDIR}"
+  install -d "${SRCDIR}/protocol" "${SRCDIR}/libfprint/drivers" \
+    "${SRCDIR}/libfprint-patches" "${SRCDIR}/packaging/arch" \
+    "${SRCDIR}/packaging/bazzite" "${SRCDIR}/install" "${SRCDIR}/docs"
+  install -m0644 "${SRC}/focal_spi.c" "${SRC}/Makefile" "${SRC}/dkms.conf" "${SRCDIR}/"
+  install -m0644 "${SRC}"/protocol/*.h "${SRCDIR}/protocol/"
+  install -m0644 "${SRC}"/libfprint/drivers/* "${SRCDIR}/libfprint/drivers/"
+  install -m0644 "${SRC}"/libfprint-patches/*.patch "${SRCDIR}/libfprint-patches/"
+  install -m0644 "${SRC}/packaging/arch/PKGBUILD" "${SRCDIR}/packaging/arch/"
+  install -m0644 "${SRC}"/packaging/bazzite/* "${SRCDIR}/packaging/bazzite/"
+  chmod 0755 "${SRCDIR}/packaging/bazzite/fte4800-bazzite"
+  install -m0644 "${SRC}/install/70-focal-spi.rules" "${SRCDIR}/install/"
+  install -m0644 "${SRC}/docs/bazzite.md" "${SRCDIR}/docs/" 2>/dev/null || true
+  install -d "${PREFIX}/sbin"
+  install -m0755 "${SRC}/packaging/bazzite/fte4800-bazzite" "${BINPATH}"
+}
+
+install_system_files() {
+  local b=${SRC}/packaging/bazzite
+  log "Installing udev rule, systemd units and fprintd drop-in"
+  install -Dm0644 "${SRC}/install/70-focal-spi.rules" "${UDEV_RULE}"
+  install -Dm0644 "${b}/fte4800-kmod.service" "${UNIT_DIR}/fte4800-kmod.service"
+  install -Dm0644 "${b}/fte4800-kmod-rebuild.service" "${UNIT_DIR}/fte4800-kmod-rebuild.service"
+  install -Dm0644 "${b}/00-fte4800.conf" "${DROPIN_DIR}/00-fte4800.conf"
+  install -d -m0755 "${CONF_DIR}"
+  [[ -f ${CONFIG} ]] || install -m0644 "${b}/config" "${CONFIG}"
+
+  if command -v semodule >/dev/null && selinuxenabled 2>/dev/null; then
+    log "Loading SELinux policy module ${SELINUX_MODULE}"
+    semodule -i "${b}/fte4800.cil"
+  fi
+
+  restorecon -RF "${UDEV_RULE}" "${UNIT_DIR}/fte4800-kmod.service" \
+    "${UNIT_DIR}/fte4800-kmod-rebuild.service" "${DROPIN_DIR}" "${CONF_DIR}" \
+    "${PREFIX}/sbin" "${SRCDIR}" 2>/dev/null || true
+  udevadm control --reload-rules
+  systemctl daemon-reload
+  systemctl enable fte4800-kmod.service
+}
+
+cmd_load() {
+  need_root
+  local krel ko
+  krel=$(uname -r)
+  ko=${STATE}/kmod/${krel}/focal_spi.ko
+
+  if ! grep -q '^focal_spi ' /proc/modules; then
+    if [[ ! -f ${ko} ]]; then
+      warn "no focal_spi.ko for kernel ${krel} (kernel was updated?)"
+      if [[ ${AUTO_REBUILD} == 1 ]]; then
+        log "Queueing fte4800-kmod-rebuild.service"
+        systemctl start --no-block fte4800-kmod-rebuild.service
+      else
+        warn "run: sudo fte4800-bazzite rebuild"
+      fi
+      return 0
+    fi
+    insmod "${ko}" || die "insmod ${ko} failed (Secure Boot key not enrolled? see: dmesg | tail)"
+  fi
+  udevadm settle -t 10 || true
+  [[ -e ${DEVNODE} ]] && restorecon -F "${DEVNODE}" 2>/dev/null || true
+  # fprintd resolves DeviceAllow= paths at start; restart it if it is running.
+  systemctl try-restart fprintd.service || true
+}
+
+cmd_rebuild() {
+  need_root
+  build_kmod "$(uname -r)"
+  cmd_load
+}
+
+cmd_mok_enroll() {
+  need_root
+  install -d -m0700 "${MOK_DIR}"
+  if [[ ! -f ${MOK_DIR}/MOK.priv ]]; then
+    log "Generating local module-signing key in ${MOK_DIR}"
+    openssl req -new -x509 -newkey rsa:2048 -nodes -days 36500 -sha256 \
+      -subj "/CN=$(hostname) FTE4800 local module signing key/" \
+      -addext "basicConstraints=critical,CA:FALSE" \
+      -addext "keyUsage=digitalSignature" \
+      -addext "extendedKeyUsage=codeSigning,1.3.6.1.4.1.2312.16.1.2" \
+      -outform DER -keyout "${MOK_DIR}/MOK.priv" -out "${MOK_DIR}/MOK.der" 2>/dev/null
+    chmod 0600 "${MOK_DIR}/MOK.priv"
+  fi
+  local state
+  state=$(mokutil --test-key "${MOK_DIR}/MOK.der" 2>&1 || true)
+  if grep -qi 'is already enrolled' <<<"${state}"; then
+    log "Signing key is already enrolled."
+    return 0
+  fi
+  if grep -qi 'already in the enrollment request' <<<"${state}"; then
+    log "Enrollment already requested; reboot and complete it in MokManager."
+    return 0
+  fi
+  log "Requesting MOK enrollment. Choose a one-time password; you will type it once in MokManager after reboot."
+  mokutil --import "${MOK_DIR}/MOK.der"
+  MOK_PENDING=1
+}
+
+cmd_install() {
+  need_root
+  [[ -f /run/ostree-booted ]] || warn "this does not look like an ostree system; continuing anyway"
+  command -v podman >/dev/null || die "podman is required (it ships with Bazzite)"
+  [[ -e ${ACPI_DEV} ]] || warn "${ACPI_DEV} not present: this machine may not have the FTE4800 sensor"
+  rpm -q fprintd >/dev/null 2>&1 || die "fprintd is not installed. Run: rpm-ostree install fprintd fprintd-pam && systemctl reboot"
+  rpm -q fprintd-pam >/dev/null 2>&1 || warn "fprintd-pam is not installed; fingerprint login/sudo needs it (rpm-ostree install fprintd-pam)"
+
+  MOK_PENDING=0
+  if secure_boot_enabled; then
+    log "Secure Boot is enabled: the module must be signed with an enrolled key."
+    cmd_mok_enroll
+  fi
+
+  stage_sources
+  build_libfprint
+  build_kmod "$(uname -r)"
+  local staged
+  staged=$(staged_kernel || true)
+  if [[ -n ${staged} && ${staged} != "$(uname -r)" ]]; then
+    log "A staged deployment uses kernel ${staged}; pre-building for it too"
+    build_kmod "${staged}" || warn "pre-build for ${staged} failed; it will be retried after reboot"
+  fi
+  install_system_files
+
+  if [[ ${MOK_PENDING} == 1 ]]; then
+    cat <<MSG
+
+Installation finished, but the signing key still has to be enrolled:
+  1. Reboot:  systemctl reboot
+  2. In the blue MokManager screen choose "Enroll MOK" -> "Continue" -> "Yes",
+     enter the password you just chose, then "Reboot".
+  3. After boot the module loads automatically. Check with:
+       sudo fte4800-bazzite status
+MSG
+    return 0
+  fi
+
+  systemctl restart fte4800-kmod.service
+  cmd_status
+  cat <<MSG
+
+Done. Enroll a finger with:   fprintd-enroll
+or System Settings -> Users -> Configure Fingerprint Authentication.
+MSG
+}
+
+cmd_status() {
+  local krel
+  krel=$(uname -r)
+  echo "Kernel:            ${krel}"
+  echo "Sensor (ACPI):     $([[ -e ${ACPI_DEV} ]] && echo present || echo MISSING)"
+  echo "Secure Boot:       $(secure_boot_enabled && echo enabled || echo disabled/unknown)"
+  if [[ -f ${MOK_DIR}/MOK.der ]]; then
+    echo "Signing key:       $(mokutil --test-key "${MOK_DIR}/MOK.der" 2>&1 | head -n1)"
+  fi
+  echo "Module built:      $([[ -f ${STATE}/kmod/${krel}/focal_spi.ko ]] && echo yes || echo NO)"
+  echo "Module loaded:     $(grep -q '^focal_spi ' /proc/modules && echo yes || echo NO)"
+  echo "Device node:       $(ls -Z "${DEVNODE}" 2>/dev/null || echo MISSING)"
+  echo "libfprint:         $(cat "${LIBDIR}/libfprint-version" 2>/dev/null || echo NOT INSTALLED)"
+  echo "SELinux module:    $(semodule -l 2>/dev/null | grep -qx "${SELINUX_MODULE}" && echo loaded || echo not loaded)"
+  echo "SELinux fallback:  $(semodule -l 2>/dev/null | grep -qx "${SELINUX_PERMISSIVE_MODULE}" && echo 'fprintd_t PERMISSIVE' || echo off)"
+  echo "fprintd:           $(systemctl is-active fprintd.service 2>/dev/null || true)"
+  echo "fprintd binds:     $(systemctl show -P BindReadOnlyPaths fprintd.service 2>/dev/null)"
+}
+
+cmd_selinux_debug() {
+  need_root
+  log "Recent SELinux denials involving fprintd / focal_spi:"
+  ausearch -m AVC,USER_AVC -ts recent 2>/dev/null | grep -E 'fprintd|focal|fte4800' || echo "(none)"
+}
+
+cmd_selinux_permissive() {
+  need_root
+  case ${1:-} in
+    on)
+      local d
+      d=$(mktemp -d /var/tmp/fte4800-perm.XXXXXX)
+      # semodule derives the module name from the file name.
+      echo '(typepermissive fprintd_t)' > "${d}/${SELINUX_PERMISSIVE_MODULE}.cil"
+      semodule -i "${d}/${SELINUX_PERMISSIVE_MODULE}.cil"
+      rm -rf "${d}"
+      systemctl try-restart fprintd.service || true
+      warn "fprintd_t is now permissive (denials are logged, not enforced). Collect 'selinux-debug' output and report it."
+      ;;
+    off)
+      semodule -r "${SELINUX_PERMISSIVE_MODULE}" && systemctl try-restart fprintd.service || true
+      ;;
+    *) die "usage: fte4800-bazzite selinux-permissive on|off" ;;
+  esac
+}
+
+cmd_uninstall() {
+  need_root
+  systemctl disable --now fte4800-kmod.service 2>/dev/null || true
+  systemctl stop fte4800-kmod-rebuild.service 2>/dev/null || true
+  rm -f "${UNIT_DIR}/fte4800-kmod.service" "${UNIT_DIR}/fte4800-kmod-rebuild.service" \
+    "${DROPIN_DIR}/00-fte4800.conf" "${UDEV_RULE}"
+  rmdir "${DROPIN_DIR}" 2>/dev/null || true
+  semodule -r "${SELINUX_PERMISSIVE_MODULE}" 2>/dev/null || true
+  semodule -r "${SELINUX_MODULE}" 2>/dev/null || true
+  rmmod focal_spi 2>/dev/null || true
+  rm -rf "${LIBDIR}" "${STATE}" "${SRCDIR}" "${BINPATH}"
+  systemctl daemon-reload
+  udevadm control --reload-rules
+  systemctl try-restart fprintd.service || true
+  if [[ ${1:-} == --purge ]]; then
+    [[ -f ${MOK_DIR}/MOK.der ]] && mokutil --delete "${MOK_DIR}/MOK.der" || true
+    rm -rf "${CONF_DIR}"
+    log "Purged config. If a MOK deletion was requested, confirm it in MokManager on next boot."
+  else
+    log "Removed. ${CONF_DIR} (config and signing key) was kept; use --purge to remove it."
+  fi
+  log "Enrolled fingerprints in /var/lib/fprint were not touched."
+}
+
+usage() {
+  cat <<EOF
+FocalTech FTE4800 fingerprint stack for Bazzite / Fedora Atomic
+
+  sudo $0 install              build everything, install, enable at boot
+  sudo $0 status               show what is installed / loaded
+  sudo $0 rebuild              rebuild + load focal_spi for the running kernel
+  sudo $0 build-kmod [KREL]    build focal_spi for KREL (default: running kernel)
+  sudo $0 build-kmod --staged  pre-build for the deployment staged by an update
+  sudo $0 build-libfprint      rebuild the private libfprint (+ vendor DLL)
+  sudo $0 load                 load focal_spi (used by fte4800-kmod.service)
+  sudo $0 mok-enroll           create/enroll a Secure Boot module signing key
+  sudo $0 selinux-debug        show recent SELinux denials for fprintd
+  sudo $0 selinux-permissive on|off   diagnostic fallback for SELinux issues
+  sudo $0 uninstall [--purge]  remove everything (--purge also removes the key)
+
+Configuration: ${CONFIG}
+EOF
+}
+
+main() {
+  local cmd=${1:-help}
+  shift || true
+  case ${cmd} in
+    install)            cmd_install ;;
+    status)             cmd_status ;;
+    rebuild)            cmd_rebuild ;;
+    build-kmod)
+      if [[ ${1:-} == --staged ]]; then
+        local k
+        k=$(staged_kernel)
+        [[ -n ${k} ]] || die "no staged deployment found (run 'ujust update' or 'rpm-ostree upgrade' first)"
+        build_kmod "${k}"
+      else
+        build_kmod "${1:-$(uname -r)}"
+      fi ;;
+    build-libfprint)    build_libfprint; systemctl try-restart fprintd.service || true ;;
+    load)               cmd_load ;;
+    mok-enroll)         MOK_PENDING=0; cmd_mok_enroll ;;
+    selinux-debug)      cmd_selinux_debug ;;
+    selinux-permissive) cmd_selinux_permissive "$@" ;;
+    uninstall)          cmd_uninstall "$@" ;;
+    help|-h|--help)     usage ;;
+    *)                  usage; exit 1 ;;
+  esac
+}
+
+main "$@"

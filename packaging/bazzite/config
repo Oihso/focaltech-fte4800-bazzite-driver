@@ -1,0 +1,17 @@
+# /etc/focaltech-fte4800/config — sourced by fte4800-bazzite (bash syntax).
+
+# Rebuild focal_spi automatically at boot when the kernel changed (needs network).
+AUTO_REBUILD=1
+
+# libfprint release to patch. "auto" = same version as the host libfprint RPM,
+# falling back to the version pinned in packaging/arch/PKGBUILD.
+LIBFPRINT_VERSION=auto
+
+# Where to find kernel-devel for Bazzite kernels.
+AKMODS_IMAGE=ghcr.io/ublue-os/akmods
+
+# Explicit kernel-devel RPM (local path or URL) if automatic lookup fails.
+KERNEL_DEVEL_RPM=
+
+# Build container (default: registry.fedoraproject.org/fedora:<VERSION_ID>).
+FEDORA_IMAGE=

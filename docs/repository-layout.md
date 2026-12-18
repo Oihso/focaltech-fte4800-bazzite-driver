@@ -5,6 +5,7 @@
     libfprint/drivers/                  canonical native FTE4800 sources
     libfprint-patches/                  downstream libfprint patch
     packaging/arch/                     complete local Arch package
+    packaging/bazzite/                  Bazzite / Fedora Atomic installer (see docs/bazzite.md)
     docs/                               hardware and integration documentation
     install/                            development and recovery helpers
     tests/                              tests

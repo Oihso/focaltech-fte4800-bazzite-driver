@@ -1,0 +1,16 @@
+; SELinux policy module for the FocalTech FTE4800 stack on Fedora / Bazzite.
+; Loaded with: semodule -i fte4800.cil   (no compiler needed, CIL is native)
+;
+; 1. Give /dev/focal_moh_spi its own device type instead of the generic
+;    device_t, and let the confined fprintd daemon use it.
+(type fte4800_device_t)
+(roletype object_r fte4800_device_t)
+(typeattributeset device_node (fte4800_device_t))
+(allow fte4800_device_t device_t (filesystem (associate)))
+(filecon "/dev/focal_moh_spi" char (system_u object_r fte4800_device_t ((s0) (s0))))
+(allow fprintd_t fte4800_device_t (chr_file (getattr open read write ioctl lock)))
+
+; 2. vendor-engine.c copies the FocalTech PE image into a memfd and maps the
+;    code sections from it with PROT_READ|PROT_EXEC (never W+X, so systemd's
+;    MemoryDenyWriteExecute= still holds). memfd files are tmpfs_t.
+(allow fprintd_t tmpfs_t (file (getattr open read write map execute)))

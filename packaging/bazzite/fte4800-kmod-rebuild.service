@@ -1,0 +1,11 @@
+[Unit]
+Description=Rebuild FocalTech FTE4800 kernel module for the running kernel
+Documentation=file:///usr/local/src/focaltech-fte4800/docs/bazzite.md
+Wants=network-online.target
+After=network-online.target fte4800-kmod.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/fte4800-bazzite rebuild
+TimeoutStartSec=45min
+Nice=10
