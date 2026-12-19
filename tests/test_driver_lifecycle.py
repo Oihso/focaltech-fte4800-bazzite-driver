@@ -45,6 +45,26 @@ class DriverLifecycleTests(unittest.TestCase):
         self.assertIn("IRQF_TRIGGER_RISING | IRQF_ONESHOT", SOURCE)
         self.assertNotIn("IRQF_TRIGGER_HIGH | IRQF_ONESHOT", SOURCE)
 
+    def test_cs_polarity_is_scoped_and_overridable(self):
+        probe = function_body("static int focal_probe")
+        self.assertIn("static int cs_high = -1;", SOURCE)
+        self.assertIn("module_param(cs_high, int, 0444)", SOURCE)
+        self.assertIn('DMI_EXACT_MATCH(DMI_PRODUCT_NAME, "MEGABOOK T16 Pro")', SOURCE)
+        self.assertIn('DMI_EXACT_MATCH(DMI_BOARD_NAME, "T16MA Pro")', SOURCE)
+        self.assertIn("cs_high < -1 || cs_high > 1", probe)
+        self.assertIn("spi->mode = FTE4800_SPI_MODE;", probe)
+        self.assertIn("cs_high == 1 ||", probe)
+        self.assertIn("cs_high == -1 && dmi_check_system(focal_cs_high_dmi)", probe)
+        self.assertLess(probe.index("spi->mode |= SPI_CS_HIGH;"),
+                        probe.index("spi_setup(spi)"))
+
+    def test_raw_probe_restores_selected_mode(self):
+        # A diagnostic transfer must restore the board-specific mode rather
+        # than a hard-coded active-low mode.
+        body = function_body("static long focal_raw_xfer(struct focal_fp_data *data, unsigned long arg)\n{")
+        self.assertIn("old_mode = data->spi->mode;", body)
+        self.assertIn("data->spi->mode = old_mode;", body)
+
     def test_irq_does_not_invent_finger_state(self):
         irq = function_body("static irqreturn_t focal_irq_thread")
         self.assertIn("FOCAL_WAKE_EVENT_INT", irq)

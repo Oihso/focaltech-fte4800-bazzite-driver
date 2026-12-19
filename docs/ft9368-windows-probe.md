@@ -2,9 +2,37 @@
 
 The MEGABOOK T16 Pro (board T16MA Pro, BIOS 1.25) exposes ACPI FTE4800
 on the Intel Meteor Lake SPI controller. Linux can bind the transport,
-but the application-information read returns 32 zero bytes at
-100 kHz–1 MHz. Successful SPI completion is not proof of a sensor reply.
-The existing Infinix ZERO BOOK path remains the default.
+but with active-low chip select the application-information read returned
+32 zero bytes at 100 kHz–1 MHz. Successful SPI completion is not proof of
+a sensor reply. The existing Infinix ZERO BOOK path remains the default.
+
+## Confirmed MEGABOOK T16 Pro chip-select quirk
+
+A hardware test at 1 MHz on this board received all zeros with mode
+flags `0x00`. With flags `0x04` (`SPI_MODE_0 | SPI_CS_HIGH`), a wake frame
+followed by the full-duplex application-information read returned:
+
+```
+00 00 ff 00 00 00 00 00 00 00 00 5f 21 07 00 20
+22 07 29 93 68 13 00 40 50 00 00 00 00 00 00 00
+```
+
+This is a real FT9368 reply (ID `0x9368`, firmware version `0x13`,
+64 x 80 geometry), despite the ACPI `PolarityLow` declaration. It does
+not establish that wake or full-duplex framing is required, or that
+enrollment and verification succeed. The chip-select result is independent
+of firmware flashing and no alternative chip profile is needed.
+
+The module now selects `SPI_CS_HIGH` for the exact DMI product name
+`MEGABOOK T16 Pro` and board name `T16MA Pro`. Other boards retain the
+original active-low default. The read-only module-load parameter
+`cs_high=-1` is the default board-quirk policy; `cs_high=0` and `cs_high=1`
+explicitly select active-low or active-high, respectively. Raw diagnostics
+temporarily overriding mode restore the selected mode afterward.
+
+The original FocalTech Linux module also uses `SPI_CS_HIGH`; a similar
+ACPI/polarity mismatch was reported on a different FocalTech chip in
+[libfprint-fte3600 #2](https://github.com/SamSeven777/libfprint-fte3600/issues/2#issuecomment-5981476115).
 
 ## Evidence from the Windows driver
 
@@ -68,7 +96,9 @@ information reads:
 | wake-only | Yes | Two transfers |
 | windows-wake+full-duplex | Yes | Single transfer |
 
-Default speed and mode are those of the already-loaded driver.
+Default speed and mode are those of the already-loaded driver. With the
+MEGABOOK quirk applied, repeat these profiles to determine independently
+whether wake and/or full-duplex reads are still needed.
 Optionally repeat at e.g. `--speed 500000` (mode is unchanged).
 The module's automatic `windows_wake` must be off during the comparison.
 Only `0x9368` at the established offset is PASS. All-zero, all-FF and
@@ -87,6 +117,17 @@ sudo systemctl stop fprintd.service
 # If focal_spi is loaded, unload it before loading the newly signed module.
 sudo rmmod focal_spi
 sudo fte4800-bazzite load
+```
+
+On the confirmed MEGABOOK, check the kernel log for `ready: mode=4` and
+run the four-profile probe again before enabling runtime flags. If the
+updated module works, keep the installer's source copy in sync for later
+automatic kernel rebuilds:
+
+```bash
+sudo install -m0644 focal_spi.c /usr/local/src/focaltech-fte4800/focal_spi.c
+sudo install -m0644 protocol/fte4800_protocol.h \
+  /usr/local/src/focaltech-fte4800/protocol/fte4800_protocol.h
 ```
 
 The module has two independent runtime parameters, both defaulting to off.

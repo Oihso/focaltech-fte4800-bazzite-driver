@@ -9,6 +9,7 @@
  */
 #include <linux/acpi.h>
 #include <linux/delay.h>
+#include <linux/dmi.h>
 #include <linux/errno.h>
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
@@ -29,6 +30,25 @@
 static bool trace_requests = false;
 module_param(trace_requests, bool, 0644);
 MODULE_PARM_DESC(trace_requests, "Log raw misc-device SPI request payloads");
+
+/* Preserve the original active-low default for unvalidated boards. The
+ * MEGABOOK T16 Pro reports PolarityLow in ACPI but returns a real FT9368
+ * identity only with SPI_CS_HIGH on its Intel SPI controller.
+ */
+static int cs_high = -1;
+module_param(cs_high, int, 0444);
+MODULE_PARM_DESC(cs_high, "Chip select: -1=board quirk/default, 0=active-low, 1=active-high");
+
+static const struct dmi_system_id focal_cs_high_dmi[] = {
+    {
+        .ident = "MEGABOOK T16 Pro (T16MA Pro)",
+        .matches = {
+            DMI_EXACT_MATCH(DMI_PRODUCT_NAME, "MEGABOOK T16 Pro"),
+            DMI_EXACT_MATCH(DMI_BOARD_NAME, "T16MA Pro"),
+        },
+    },
+    { }
+};
 
 /* These are deliberately independent and off by default until validated
  * on additional FTE4800 boards. Change them only with userspace stopped.
@@ -600,7 +620,14 @@ static int focal_probe(struct spi_device *spi)
     struct focal_fp_data *data;
     int ret;
 
+    if (cs_high < -1 || cs_high > 1)
+        return dev_err_probe(&spi->dev, -EINVAL,
+                             "cs_high must be -1, 0 or 1\n");
+
     spi->mode = FTE4800_SPI_MODE;
+    if (cs_high == 1 ||
+        (cs_high == -1 && dmi_check_system(focal_cs_high_dmi)))
+        spi->mode |= SPI_CS_HIGH;
     spi->bits_per_word = 8;
     spi->max_speed_hz = FTE4800_SPI_HZ;
 
