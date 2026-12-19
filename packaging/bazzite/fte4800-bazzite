@@ -289,9 +289,9 @@ build_libfprint() {
     -e CAB_SHA="$(pkgbuild_var _vendor_cab_sha256)" \
     -e DLL_SHA="$(pkgbuild_var _vendor_sha256)" \
     "$(fedora_image)" bash -euo pipefail -c '
-      dnf -y -q install git gcc meson ninja-build pkgconf-pkg-config patch diffutils \
+      dnf -y -q install git gcc gcc-c++ meson ninja-build pkgconf-pkg-config patch diffutils \
         cabextract curl glib2-devel libgusb-devel libgudev-devel pixman-devel \
-        openssl-devel cairo-devel gobject-introspection-devel systemd-devel \
+        openssl-devel cairo-devel gobject-introspection-devel systemd-devel "pkgconfig(udev)" \
         gtk-doc python3-cairo python3-gobject >/dev/null
       mkdir /b && cd /b
 
@@ -369,7 +369,7 @@ stage_sources() {
   install -m0644 "${SRC}"/packaging/bazzite/* "${SRCDIR}/packaging/bazzite/"
   chmod 0755 "${SRCDIR}/packaging/bazzite/fte4800-bazzite"
   install -m0644 "${SRC}/install/70-focal-spi.rules" "${SRCDIR}/install/"
-  install -m0644 "${SRC}/docs/bazzite.md" "${SRCDIR}/docs/" 2>/dev/null || true
+  install -m0644 "${SRC}/docs/bazzite.md" "${SRC}/docs/ft9368-windows-probe.md" "${SRCDIR}/docs/" 2>/dev/null || true
   install -d "${PREFIX}/sbin"
   install -m0755 "${SRC}/packaging/bazzite/fte4800-bazzite" "${BINPATH}"
 }
@@ -387,6 +387,11 @@ install_system_files() {
   if command -v semodule >/dev/null && selinuxenabled 2>/dev/null; then
     log "Loading SELinux policy module ${SELINUX_MODULE}"
     semodule -i "${b}/fte4800.cil"
+    # Fresh installation builds the signed module before installing policy.
+    # Apply the newly registered module context before the boot service starts.
+    if [[ -d ${STATE}/kmod ]]; then
+      restorecon -RF "${STATE}/kmod"
+    fi
   fi
 
   restorecon -RF "${UDEV_RULE}" "${UNIT_DIR}/fte4800-kmod.service" \
@@ -414,7 +419,7 @@ cmd_load() {
       fi
       return 0
     fi
-    insmod "${ko}" || die "insmod ${ko} failed (Secure Boot key not enrolled? see: dmesg | tail)"
+    insmod "${ko}" || die "insmod ${ko} failed (check Secure Boot/signature and SELinux AVCs: journalctl -k -b; ausearch -m AVC,USER_AVC -ts recent -i)"
   fi
   udevadm settle -t 10 || true
   [[ -e ${DEVNODE} ]] && restorecon -F "${DEVNODE}" 2>/dev/null || true

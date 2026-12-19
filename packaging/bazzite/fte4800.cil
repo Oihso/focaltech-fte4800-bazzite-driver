@@ -14,3 +14,9 @@
 ;    code sections from it with PROT_READ|PROT_EXEC (never W+X, so systemd's
 ;    MemoryDenyWriteExecute= still holds). memfd files are tmpfs_t.
 (allow fprintd_t tmpfs_t (file (getattr open read write map execute)))
+
+; 3. The root-owned, signed transport is stored outside /usr/lib/modules
+;    on the writable Atomic host. Use Fedora's existing kernel-module type
+;    so the systemd loader can load it without granting access to var_lib_t.
+;    Restrict the persistent context to focal_spi.ko in per-kernel folders.
+(filecon "/var/lib/focaltech-fte4800/kmod/[^/]+/focal_spi[.]ko" file (system_u object_r modules_object_t ((s0) (s0))))

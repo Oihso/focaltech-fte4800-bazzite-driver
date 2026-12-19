@@ -4,11 +4,12 @@
  * Copyright (C) 2026 Bharath Yadav.
  *
  * The misc-device interface mirrors the FocalTech userspace transport ABI.
- * It does not interpret sensor commands except for the already verified
- * FT9368 identity diagnostic exposed by the test tool.
+ * It does not interpret biometric data. The optional FT9368 wake operation
+ * and full-duplex framing mirror the Windows SPI transport.
  */
 #include <linux/acpi.h>
 #include <linux/delay.h>
+#include <linux/dmi.h>
 #include <linux/errno.h>
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
@@ -29,6 +30,35 @@
 static bool trace_requests = false;
 module_param(trace_requests, bool, 0644);
 MODULE_PARM_DESC(trace_requests, "Log raw misc-device SPI request payloads");
+
+/* Preserve the original active-low default for unvalidated boards. The
+ * MEGABOOK T16 Pro reports PolarityLow in ACPI but returns a real FT9368
+ * identity only with SPI_CS_HIGH on its Intel SPI controller.
+ */
+static int cs_high = -1;
+module_param(cs_high, int, 0444);
+MODULE_PARM_DESC(cs_high, "Chip select: -1=board quirk/default, 0=active-low, 1=active-high");
+
+static const struct dmi_system_id focal_cs_high_dmi[] = {
+    {
+        .ident = "MEGABOOK T16 Pro (T16MA Pro)",
+        .matches = {
+            DMI_EXACT_MATCH(DMI_PRODUCT_NAME, "MEGABOOK T16 Pro"),
+            DMI_EXACT_MATCH(DMI_BOARD_NAME, "T16MA Pro"),
+        },
+    },
+    { }
+};
+
+/* These are deliberately independent and off by default until validated
+ * on additional FTE4800 boards. Change them only with userspace stopped.
+ */
+static bool windows_wake;
+module_param(windows_wake, bool, 0644);
+MODULE_PARM_DESC(windows_wake, "Experimental: send FT9368 wake frame after reset");
+static bool full_duplex;
+module_param(full_duplex, bool, 0644);
+MODULE_PARM_DESC(full_duplex, "Experimental: use a single full-duplex SPI read");
 
 #define SPI_READ_ONLY  FTE4800_COMPAT_READ_ONLY
 #define SPI_READ_WRITE FTE4800_COMPAT_READ_WRITE
@@ -111,6 +141,29 @@ static DECLARE_WAIT_QUEUE_HEAD(focal_poll_wq);
 
 static long focal_raw_xfer(struct focal_fp_data *data, unsigned long arg);
 
+static int focal_windows_wake(struct focal_fp_data *data)
+{
+    /* UMDF 2.2.3.89: a zero-length read of 0xff00 clocks four bytes
+     * in one full-duplex transfer, before the identification read.
+     * Use the allocated buffers, not stack memory, for SPI DMA safety.
+     */
+    struct spi_transfer xfer = {
+        .tx_buf = data->wr_buf,
+        .rx_buf = data->rd_buf,
+        .len = FTE4800_WAKE_FRAME_BYTES,
+    };
+    int ret;
+
+    memset(data->wr_buf, 0, FTE4800_WAKE_FRAME_BYTES);
+    data->wr_buf[0] = FTE4800_WAKE_REG;
+    ret = spi_sync_transfer(data->spi, &xfer, 1);
+    if (ret)
+        return ret;
+
+    usleep_range(FTE4800_WAKE_DELAY_US, 2 * FTE4800_WAKE_DELAY_US);
+    return 0;
+}
+
 static int focal_hw_reset(struct focal_fp_data *data)
 {
     /*
@@ -123,6 +176,8 @@ static int focal_hw_reset(struct focal_fp_data *data)
     msleep(10);
     gpiod_set_value_cansleep(data->reset_gpio, 1);   /* release HIGH */
     msleep(350);                                      /* FT9368 auto-boots from flash in ~300ms (measured) */
+    if (READ_ONCE(windows_wake))
+        return focal_windows_wake(data);
     return 0;
 }
 
@@ -165,6 +220,29 @@ static int focal_validate_request(struct focal_spi_request *req, size_t count,
     return 0;
 }
 
+static int focal_full_duplex_read(struct focal_fp_data *data,
+                                struct focal_spi_request *req,
+                                u16 tx_len, u16 rx_len)
+{
+    /* The caller validated tx_len + rx_len against MAX_BUFF_SIZE.
+     * Windows clocks the header and zero-filled payload continuously,
+     * then consumes only the RX bytes after the header.
+     */
+    struct spi_transfer xfer = {
+        .tx_buf = data->wr_buf,
+        .rx_buf = data->rd_buf,
+        .len = (unsigned int)tx_len + rx_len,
+    };
+    int ret;
+
+    memmove(data->wr_buf, req->payload, tx_len);
+    memset(data->wr_buf + tx_len, 0, rx_len);
+    ret = spi_sync_transfer(data->spi, &xfer, 1);
+    if (!ret)
+        memmove(data->rd_buf, data->rd_buf + tx_len, rx_len);
+    return ret;
+}
+
 static int focal_spi_read_request(struct focal_fp_data *data,
                                   struct focal_spi_request *req,
                                   u16 tx_len, u16 rx_len)
@@ -186,7 +264,10 @@ static int focal_spi_read_request(struct focal_fp_data *data,
     memset(data->rd_buf, 0, rx_len);
 
     if (req->type == SPI_READ_WRITE) {
-        memcpy(data->wr_buf, req->payload, tx_len);
+        if (READ_ONCE(full_duplex))
+            return focal_full_duplex_read(data, req, tx_len, rx_len);
+
+        memmove(data->wr_buf, req->payload, tx_len);
         {
             int ret = spi_write_then_read(data->spi, data->wr_buf, tx_len,
                                           data->rd_buf, rx_len);
@@ -539,7 +620,14 @@ static int focal_probe(struct spi_device *spi)
     struct focal_fp_data *data;
     int ret;
 
+    if (cs_high < -1 || cs_high > 1)
+        return dev_err_probe(&spi->dev, -EINVAL,
+                             "cs_high must be -1, 0 or 1\n");
+
     spi->mode = FTE4800_SPI_MODE;
+    if (cs_high == 1 ||
+        (cs_high == -1 && dmi_check_system(focal_cs_high_dmi)))
+        spi->mode |= SPI_CS_HIGH;
     spi->bits_per_word = 8;
     spi->max_speed_hz = FTE4800_SPI_HZ;
 

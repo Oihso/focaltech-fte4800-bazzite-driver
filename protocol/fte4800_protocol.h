@@ -21,4 +21,9 @@
 #define FTE4800_CHIP_ID                 0x9368U
 #define FTE4800_INFO_CHIP_OFFSET        0x13U
 
+/* UMDF application-mode wake (experimental on new hardware). */
+#define FTE4800_WAKE_REG                0xFFU
+#define FTE4800_WAKE_FRAME_BYTES        4U
+#define FTE4800_WAKE_DELAY_US           5000U
+
 #endif

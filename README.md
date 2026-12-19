@@ -1,10 +1,35 @@
 # FocalTech FTE4800 / FT9368 Linux Driver
 
-Complete Linux support for the FocalTech FTE4800 / FT9368 SPI fingerprint reader in the Infinix ZERO BOOK 13.
+Linux support for the FocalTech FTE4800 / FT9368 SPI fingerprint reader, with a working, hardware-tested implementation for **Bazzite (Fedora Atomic)** on the **MEGABOOK T16 Pro**, alongside the original Arch Linux implementation for the Infinix ZERO BOOK 13.
+
+## Hardware-tested Bazzite support
+
+| | Verified configuration |
+|---|---|
+| Laptop | MEGABOOK T16 Pro (board T16MA Pro, BIOS 1.25) |
+| Fingerprint reader | ACPI FTE4800 / physical FT9368 (chip ID `0x9368`, 64×80) |
+| OS | Bazzite DX 45, KDE (build 45.20261217) |
+| Kernel | 7.3.9-ogc1.1.fc45.x86_64 |
+| libfprint | Patched 1.94.10 |
+| Security | Secure Boot enabled; SELinux enforcing |
+
+Confirmed on physical hardware: fingerprint enrollment, verification of the
+enrolled finger, rejection of a different finger, and automatic module/service
+loading with the sensor working after reboot (19 December 2026).
+
+The installer automatically applies the MEGABOOK-specific active-high SPI
+chip-select quirk and persistent SELinux module labeling. No experimental
+wake/full-duplex settings are needed, and Secure Boot and SELinux remain enabled.
+
+**[Bazzite installation guide](docs/bazzite.md)** · **[Bazzite quick start](#bazzite--fedora-atomic-installation)**
+
+Other FTE4800-equipped laptops or Fedora Atomic images may work, but have not
+been validated by this Bazzite test. Automatic rebuilds for new kernels are
+implemented; a subsequent kernel upgrade has not yet been hardware-tested.
 
 ## Current state
 
-The project now has one complete downstream Arch package:
+The project provides a dedicated Bazzite installer and a complete downstream Arch package:
 
     focaltech-fte4800
 
@@ -21,16 +46,16 @@ The package contains the full FTE4800 stack:
     FTE4800 udev rule
     fprintd systemd drop-in
 
-The system uses the normal Arch fprintd package. fprintd is not patched or rebuilt.
+Both installation paths use the distribution’s stock fprintd package. fprintd is not patched or rebuilt.
 
-The current package builds upstream libfprint v1.94.10 and then applies the FTE4800 downstream patch. Future upstream updates must follow the same model.
+The Arch package builds upstream libfprint v1.94.10 and applies the FTE4800 downstream patch. The Bazzite installer tries the host version first and falls back to the pinned release if the patch is incompatible. Future upstream updates must follow the same model.
 
 ## Architecture
 
     FTE4800 / FT9368
             |
             v
-    focal_spi DKMS
+    focal_spi (DKMS on Arch; signed per-kernel module on Bazzite)
             |
             v
     /dev/focal_moh_spi
@@ -87,7 +112,8 @@ Do not turn that into a claim of zero FAR, zero FRR or security certification.
 
     ACPI FTE4800:00
     ACPI device FTE4800
-    controller path _SB.PC00.SPI2.FPNT
+    controller path _SB.PC00.SPI2.FPNT (Infinix reference)
+    controller path _SB.PC00.SPI1.FPNT (MEGABOOK T16 Pro)
     sensor FocalTech FT9368
     image 64x80
     pixels 8-bit grayscale
@@ -117,9 +143,9 @@ Capture:
 
 Frame size is 5120 bytes.
 
-## Complete package installation
+## Arch Linux package installation
 
-The package is the normal installation mechanism.
+On Arch Linux, the downstream package is the normal installation mechanism.
 
     cd ~/projects/focaltech-fte4800-linux-driver/packaging/arch
     makepkg -Cfs
@@ -158,12 +184,17 @@ Secure Boot is common. Use the dedicated helper instead:
 
     git clone https://github.com/Oihso/focaltech-fte4800-linux-driver.git
     cd focaltech-fte4800-linux-driver
-    sudo ./packaging/bazzite/fte4800-bazzite install
+    sudo bash packaging/bazzite/fte4800-bazzite install
 
 It builds the kernel module and libfprint in Fedora containers, signs the
 module for Secure Boot, installs only into /usr/local, /var and /etc, and
-rebuilds automatically after kernel updates. Full instructions:
+provides an automatic kernel-update rebuild service. It does not replace the
+system libfprint or fprintd RPMs. Full instructions:
 [docs/bazzite.md](docs/bazzite.md).
+
+If an ACPI FTE4800 device is present but its physical ID reads as
+`0x0000`, see [experimental Windows-style initialization](docs/ft9368-windows-probe.md)
+for a no-rebuild SPI probe and opt-in kernel transport options.
 
 ## Updating libfprint
 
@@ -193,13 +224,17 @@ Update procedure:
 
 ## fprintd policy
 
-Stock Arch fprintd is used.
+Stock distribution fprintd is used on both Arch and Bazzite.
 
 The historical fprintd preflight-status patch is not part of the production stack.
 
 Do not rebuild or patch fprintd unless an independently reproduced fprintd defect requires it.
 
 ## Removal
+
+On Bazzite, use `sudo fte4800-bazzite uninstall` (see the [uninstall guide](docs/bazzite.md#uninstall)).
+
+On Arch:
 
     sudo systemctl stop fprintd
     sudo pacman -Rns focaltech-fte4800
@@ -209,12 +244,13 @@ Do not rebuild or patch fprintd unless an independently reproduced fprintd defec
 
 ## Development tooling
 
-The production installation path is the Arch package under `packaging/arch/`.
+The production installation paths are the Arch package under `packaging/arch/`
+and the Fedora Atomic installer under `packaging/bazzite/`.
 The old manual installers and historical custom fprintd deployment scripts have
 been removed from the active tree. Research snapshots remain under `archive/`
 for provenance and reference only.
 
-Use the package for installation and the reusable tools/tests for development,
+Use the appropriate package or installer for installation and the reusable tools/tests for development,
 diagnostics, and validation.
 
 ## Validation
