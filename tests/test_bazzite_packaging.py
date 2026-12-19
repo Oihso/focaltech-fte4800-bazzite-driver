@@ -38,6 +38,11 @@ class BazzitePackagingTests(unittest.TestCase):
         self.assertIn("fte4800.c vendor-engine.c vendor-engine.h", text)
         self.assertIn("differs from canonical source", text)
 
+    def test_libfprint_build_has_cpp_and_udev_pkgconfig(self):
+        text = SCRIPT.read_text().split("build_libfprint() {", 1)[1]
+        self.assertIn("gcc gcc-c++ meson", text)
+        self.assertIn('"pkgconfig(udev)"', text)
+
     def test_paths_consistent(self):
         script = SCRIPT.read_text()
         dropin = (BAZZITE / "00-fte4800.conf").read_text()

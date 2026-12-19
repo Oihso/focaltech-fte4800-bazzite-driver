@@ -165,6 +165,10 @@ module for Secure Boot, installs only into /usr/local, /var and /etc, and
 rebuilds automatically after kernel updates. Full instructions:
 [docs/bazzite.md](docs/bazzite.md).
 
+If an ACPI FTE4800 device is present but its physical ID reads as
+`0x0000`, see [experimental Windows-style initialization](docs/ft9368-windows-probe.md)
+for a no-rebuild SPI probe and opt-in kernel transport options.
+
 ## Updating libfprint
 
 Do not pin to the historical project development commit.

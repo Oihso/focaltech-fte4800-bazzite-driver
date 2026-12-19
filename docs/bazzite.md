@@ -145,6 +145,7 @@ login can't unlock a password-protected KWallet.
 | `Module loaded: NO` after update | `systemctl status fte4800-kmod-rebuild.service`, `journalctl -u fte4800-kmod-rebuild -b` |
 | No `/dev/focal_moh_spi` while module is loaded | `sudo dmesg \| grep -i focal` (ACPI/GPIO probe errors) |
 | `fprintd-list` shows no device | `journalctl -u fprintd -b`; `sudo fte4800-bazzite selinux-debug` |
+| `FT9368 not detected` / all-zero information response | Run the [Windows-style SPI probe](ft9368-windows-probe.md) before changing kernel or libfprint settings |
 | `undefined symbol` during install | Host fprintd is newer than the patched libfprint; set `LIBFPRINT_VERSION` to the host version (`rpm -q libfprint`) and rebase the patch |
 | SELinux denials | `sudo fte4800-bazzite selinux-debug`. For diagnosis only, `sudo fte4800-bazzite selinux-permissive on` makes just `fprintd_t` permissive; please report the logged denials so `fte4800.cil` can be extended, then turn it `off` again |
 

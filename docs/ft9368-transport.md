@@ -3,13 +3,13 @@
 ## Wire-Level SPI Transport
 
 ### Read (spi_write_then_read)
-- **TX phase** (CS assert → TX → CS deassert):
+- **TX phase** (CS asserted):
   ```
   [addr_hi, addr_lo, len_hi, len_lo, 0x00, 0x00, 0x00]
   ```
   7 bytes total. `addr` is a 16-bit logical register address. `len` is 16-bit byte count.
 
-- **RX phase** (CS assert → RX → CS deassert):
+- **RX phase** (CS remains asserted until the message ends):
   ```
   [len bytes of data]
   ```
@@ -17,7 +17,9 @@
 
 - **First read after reset/state-change**: Returns shift register residue (echoes prior TX bytes). Must be discarded as a "throwaway" read.
 
-- **Verified working via Linux `spi_write_then_read()`** — separate CS assertions for TX and RX.
+- **Verified working via Linux `spi_write_then_read()`** on the reference
+  machine — two transfers in one SPI message, normally with CS held between
+  the phases (not two separate CS assertions).
 
 ### Read (full-duplex spi_sync)
 - Single transfer, same CS window:
@@ -98,6 +100,9 @@ The Windows driver uses:
 - `state(0)` / `state(1)` calls bracket each operation (SPB lock/unlock)
 - Backend value `0x7BB7` identifies the SPI target
 - Both write-then-read and full-duplex work on Linux
+
+For a version-specific disassembly and an experimental wake/full-duplex
+comparison on MEGABOOK T16 Pro, see [Windows-style initialization](ft9368-windows-probe.md).
 
 ## Remaining Unknowns
 
