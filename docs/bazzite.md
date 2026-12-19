@@ -1,8 +1,38 @@
 # Bazzite (Fedora Atomic) installation
 
 This page covers Bazzite 45 (KDE, `bazzite` / `bazzite-dx`, Fedora 45 Kinoite
-base). It should also work on other Fedora Atomic / Universal Blue images
-(Aurora, Bluefin, Silverblue, Kinoite).
+base). The implementation is hardware-tested on the MEGABOOK T16 Pro.
+Other Fedora Atomic / Universal Blue images (Aurora, Bluefin, Silverblue,
+Kinoite) may be compatible but are not covered by this hardware validation.
+
+## Hardware-validated configuration
+
+| Component | Tested |
+|---|---|
+| Laptop / board | MEGABOOK T16 Pro / T16MA Pro |
+| BIOS | 1.25 (2024-11-29) |
+| OS | Bazzite DX 45 KDE, 45.20261217 |
+| Kernel | 7.3.9-ogc1.1.fc45.x86_64 |
+| ACPI / physical sensor | FTE4800 / FT9368, ID `0x9368` |
+| SPI | Mode 0 with active-high CS (flags `0x04`), 1 MHz |
+| libfprint | Patched 1.94.10 (fallback from host 1.94.100) |
+| Secure Boot / SELinux | Enabled / enforcing |
+
+On 19 December 2026, the maintainer confirmed successful `fprintd-enroll`,
+successful verification of the enrolled finger, rejection of a different
+finger, and working automatic module/service loading after reboot.
+
+The installed kernel driver automatically selects active-high chip select for
+the exact MEGABOOK T16 Pro / T16MA Pro DMI combination; the installer applies
+the required SELinux file-context rule. Leave the experimental `windows_wake` and `full_duplex`
+parameters at their defaults (off). Other boards keep the original
+chip-select default. See [the transport investigation](ft9368-windows-probe.md)
+for the evidence.
+
+The working configuration was validated on an existing installation through
+iterative builds and fixes. A clean installation from the final combined
+revision, a subsequent kernel upgrade, suspend/resume and PAM/desktop login
+have not yet been independently hardware-tested.
 
 The Arch package (`packaging/arch/`) can't be used here because Bazzite is
 image-based:
@@ -23,8 +53,9 @@ Nothing gets layered with `rpm-ostree`.
 
 ## Requirements
 
-* An Infinix ZERO BOOK 13 (or another machine with ACPI device `FTE4800`).
-  Check with `ls /sys/bus/acpi/devices/ | grep FTE4800`.
+* A MEGABOOK T16 Pro / T16MA Pro (verified), or another machine with ACPI
+  device `FTE4800` (compatibility on Bazzite unconfirmed). Check with
+  `ls /sys/bus/acpi/devices/ | grep FTE4800`.
 * An internet connection during install and after kernel updates. The tool
   downloads `fedora:45`, the akmods image (for `kernel-devel`), libfprint
   from freedesktop GitLab, and the FocalTech driver CAB from the Microsoft
@@ -47,7 +78,7 @@ cd focaltech-fte4800-linux-driver
 ## 2. Install
 
 ```bash
-sudo ./packaging/bazzite/fte4800-bazzite install
+sudo bash packaging/bazzite/fte4800-bazzite install
 ```
 
 The install command:
@@ -71,7 +102,7 @@ If the installer says the key still has to be enrolled:
 1. `systemctl reboot`
 2. A blue **MokManager** screen appears. Choose **Enroll MOK → Continue →
    Yes**, type the password from step 2, then **Reboot**.
-3. After boot the module loads by itself.
+3. After boot, check that the module has loaded automatically (step 3 below).
 
 > Bazzite may already have the Universal Blue key enrolled. That's fine: your
 > key is added next to it.
@@ -82,19 +113,38 @@ If the installer says the key still has to be enrolled:
 sudo fte4800-bazzite status
 ```
 
-You should see `Module loaded: yes`, a device node labelled
-`fte4800_device_t`, and `fprintd binds:` listing the private libfprint.
-Then:
+You should see `Module loaded: yes` and a device node labelled
+`fte4800_device_t`. Then request the fingerprint device from fprintd and
+check the private libfprint bind mount while the daemon is active:
 
 ```bash
 fprintd-list "$USER"        # should show the FTE4800 device
+sudo fte4800-bazzite status # fprintd binds: private libfprint
 ```
+
+After reboot, confirm that boot-time loading is healthy without manual
+`insmod`:
+
+```bash
+systemctl is-enabled fte4800-kmod.service
+systemctl is-active fte4800-kmod.service
+sudo dmesg | grep 'focal-fte4800: ready' | tail -n 1
+ls -Z "/var/lib/focaltech-fte4800/kmod/$(uname -r)/focal_spi.ko"
+getenforce
+mokutil --sb-state
+```
+
+On the tested MEGABOOK the readiness message shows `mode=4 speed=1000000Hz`,
+the module is labeled `modules_object_t`, SELinux is enforcing, and Secure
+Boot is enabled. fprintd may be inactive until requested over D-Bus.
 
 ## 4. Enroll a finger and turn on fingerprint auth
 
 * GUI: **System Settings → Users → (your user) → Configure Fingerprint
   Authentication**.
 * CLI: `fprintd-enroll` (touch the sensor repeatedly), then `fprintd-verify`.
+  Check that the enrolled finger matches and a different finger does not.
+  Repeat verification after reboot.
 
 PAM: Fedora manages PAM with `authselect`. Check `authselect current`. If
 `with-fingerprint` isn't listed:
@@ -104,7 +154,9 @@ sudo authselect enable-feature with-fingerprint
 sudo authselect apply-changes
 ```
 
-This enables fingerprint for `sudo`, polkit and the SDDM / KDE lock screen.
+This makes fingerprint authentication available to PAM consumers such as
+`sudo`, polkit and SDDM / the KDE lock screen, subject to their PAM configuration.
+These login paths have not yet been hardware-validated on the MEGABOOK.
 Password login still works as a fallback. As on any distro, a fingerprint
 login can't unlock a password-protected KWallet.
 
@@ -113,7 +165,9 @@ login can't unlock a password-protected KWallet.
 * **Bazzite updates (`ujust update`, automatic updates):** after you reboot
   into a new kernel, `fte4800-kmod.service` notices the module is missing and
   starts `fte4800-kmod-rebuild.service`. It needs network and a few minutes.
-  The sensor works again once it finishes and fprintd restarts. To build
+  After a successful rebuild and fprintd restart, verify with
+  `sudo fte4800-bazzite status` and `fprintd-verify`. This mechanism is
+  implemented but has not yet been tested on a later kernel on the MEGABOOK. To build
   before rebooting:
 
   ```bash
@@ -121,7 +175,7 @@ login can't unlock a password-protected KWallet.
   ```
 
 * **Driver updates:** `git pull`, then rerun
-  `sudo ./packaging/bazzite/fte4800-bazzite install`.
+  `sudo bash packaging/bazzite/fte4800-bazzite install`.
 * **Rollback (`rpm-ostree rollback`):** modules for kernels that still exist
   in a deployment are kept, so rolling back works without a rebuild.
 
@@ -169,9 +223,18 @@ ls -Z "/var/lib/focaltech-fte4800/kmod/$(uname -r)/focal_spi.ko"
 The module should now be labeled `modules_object_t`. The policy's file-context
 rule is limited to the transport module in per-kernel subdirectories and
 the existing build command restores the label after each new build. No new
-module-load permissions or permissive SELinux domains are required.
+module-load permissions or permissive SELinux domains are required. Then
+retry the service and verify after reboot:
 
-Verbose fprintd log (same sandbox and SELinux domain as normal use):
+```bash
+sudo systemctl restart fte4800-kmod.service
+sudo fte4800-bazzite status
+fprintd-verify
+```
+
+This repair was confirmed to resolve boot-time loading on the tested MEGABOOK.
+
+### Verbose fprintd log (same sandbox and SELinux domain as normal use):
 
 ```bash
 sudo mkdir -p /etc/systemd/system/fprintd.service.d

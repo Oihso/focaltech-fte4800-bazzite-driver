@@ -1,4 +1,4 @@
-# Experimental Windows-style initialization
+# FT9368 initialization investigation and MEGABOOK T16 Pro fix
 
 The MEGABOOK T16 Pro (board T16MA Pro, BIOS 1.25) exposes ACPI FTE4800
 on the Intel Meteor Lake SPI controller. Linux can bind the transport,
@@ -19,9 +19,20 @@ followed by the full-duplex application-information read returned:
 
 This is a real FT9368 reply (ID `0x9368`, firmware version `0x13`,
 64 x 80 geometry), despite the ACPI `PolarityLow` declaration. It does
-not establish that wake or full-duplex framing is required, or that
-enrollment and verification succeed. The chip-select result is independent
-of firmware flashing and no alternative chip profile is needed.
+not require firmware flashing or an alternative chip profile.
+
+After applying active-high chip select, all four identity profiles passed
+on the MEGABOOK at 1 MHz. Without wake, the first RX was repeated `0x80`
+and the second read returned `0x9368`; with wake, the first identity
+read returned `0x9368`. The maintainer then confirmed successful fingerprint
+enrollment and verification (including rejection of another finger) with
+both optional parameters off, followed by working automatic loading after
+reboot on Bazzite 45. The required change for this board was the chip-select
+polarity, not a new biometric algorithm or a new firmware image.
+
+For permanent installation, use the [Bazzite installation guide](bazzite.md).
+The Windows-style wake and full-duplex options remain experimental
+diagnostics, not required changes for the verified board.
 
 The module now selects `SPI_CS_HIGH` for the exact DMI product name
 `MEGABOOK T16 Pro` and board name `T16MA Pro`. Other boards retain the
@@ -98,17 +109,20 @@ information reads:
 
 Default speed and mode are those of the already-loaded driver. With the
 MEGABOOK quirk applied, repeat these profiles to determine independently
-whether wake and/or full-duplex reads are still needed.
+whether wake and/or full-duplex reads are still needed on your hardware.
+On the tested MEGABOOK, all four profiles passed.
 Optionally repeat at e.g. `--speed 500000` (mode is unchanged).
 The module's automatic `windows_wake` must be off during the comparison.
 Only `0x9368` at the established offset is PASS. All-zero, all-FF and
 other ID values remain failures. Report the full log, including wake RX.
 The probe does not enroll a finger and a PASS is not biometric validation.
 
-## Second test: enable the successful profile in the driver
+## Optional second test: try a successful non-baseline profile
 
-Only if a profile passes, build and load the updated kernel module.
-On Bazzite the existing libfprint installation can remain unchanged:
+If the baseline passes, leave both experimental flags disabled. If only
+a non-baseline profile passes, the following commands allow testing it
+with the updated kernel module. On Bazzite the existing libfprint installation
+can remain unchanged:
 
 ```bash
 # Run from this updated checkout, NOT the old installed helper for building.
@@ -131,7 +145,8 @@ sudo install -m0644 protocol/fte4800_protocol.h \
 ```
 
 The module has two independent runtime parameters, both defaulting to off.
-Enable only the options corresponding to the passing profile:
+Enable only the options corresponding to the passing non-baseline profile,
+if the baseline failed:
 
 ```bash
 # Example for the combined profile:

@@ -1,5 +1,18 @@
 # FT9368 Transport Protocol — Verified Facts
 
+## Board-specific SPI chip select
+
+The Infinix reference implementation uses active-low chip select. On the
+MEGABOOK T16 Pro (T16MA Pro, BIOS 1.25), ACPI reports active-low but the
+sensor only responded with active-high chip select at 1 MHz:
+`SPI_MODE_0 | SPI_CS_HIGH` (flags `0x04`). The kernel driver applies this
+quirk for that exact board, leaving other systems unchanged.
+
+With the quirk, both two-transfer and full-duplex identity reads returned
+the physical FT9368 identifier. Enrollment and verification succeeded under
+Bazzite with the original two-transfer transport and optional Windows-style
+wake disabled. See [the hardware investigation](ft9368-windows-probe.md).
+
 ## Wire-Level SPI Transport
 
 ### Read (spi_write_then_read)
@@ -51,12 +64,12 @@
 | `0x9180` | 32 | Device info / identity descriptor | ✓ WORKING |
 | `0x9180` | 6 | Vendor POA finger-status read; response-byte interpretation from Windows RE | ✓ Reverse-engineered; not used by current native enrollment |
 | `0x9080` | 5120 | Image data (64×80 8-bit pixels) after verified SFR trigger | ✓ Verified on physical FT9368 |
-| `0xFF00` | 0 | Wake trigger (write-only) | Sent but effect unverified |
+| `0xFF00` | 0 | Wake trigger (write-only) | Optional; first identity read succeeded after wake on MEGABOOK |
 | `0x90` | 2 | ROM bootloader ID (expect 0x56A2) | ✗ Not yet obtained |
 
 ## Identity Descriptor (0x9180, 32 bytes)
 
-Verified response:
+Verified Infinix reference response:
 ```
 00 00 ff 00 00 00 00 00 00 00 00 5f 21 07 00 20 22 07 29 93 68 11 aa 40 50 00 00 00 00 00 00 00
 ```
@@ -68,8 +81,8 @@ Verified response:
 | 12-13 | 21 07 | Unknown |
 | 15-18 | 20 22 07 29 | Firmware date: 2022-07-29 |
 | 19-20 | 93 68 | Chip ID: FT9368 |
-| 21 | 0x11 | Firmware version |
-| 22 | 0xAA | Manufacturer signature |
+| 21 | 0x11 | Firmware version (0x13 on tested MEGABOOK) |
+| 22 | 0xAA | Reference response byte (0x00 on tested MEGABOOK; meaning unconfirmed) |
 | 23 | 0x40 (64) | Sensor width |
 | 24 | 0x50 (80) | Sensor height |
 
