@@ -16,6 +16,7 @@ image-based:
 | DKMS rebuild hook | Bazzite updates the kernel often | When the new kernel has no module, it's rebuilt automatically at boot (`fte4800-kmod-rebuild.service`) |
 | `LD_LIBRARY_PATH` drop-in for fprintd | Ignored: fprintd runs confined by SELinux (`fprintd_t`), so glibc runs it in secure-execution mode | The drop-in bind-mounts the private libfprint over `/usr/lib64/libfprint-2.so.2`, only inside fprintd's own mount namespace |
 | — | SELinux blocks fprintd from opening `/dev/focal_moh_spi` (labelled `device_t`) and from running the vendor engine mapped from a memfd | Ships the `fte4800` SELinux module (`packaging/bazzite/fte4800.cil`) |
+| — | SELinux blocks the systemd loader from loading a `.ko` stored with generic `var_lib_t` | Persistent file context assigns only per-kernel `focal_spi.ko` files the standard `modules_object_t` label |
 
 The system `fprintd`, `fprintd-pam` and libfprint RPMs are **not** changed.
 Nothing gets layered with `rpm-ostree`.
@@ -142,12 +143,33 @@ login can't unlock a password-protected KWallet.
 |---|---|
 | `kernel-devel for <krel> is not available` | Find `kernel-devel-$(uname -r).rpm` (Bazzite/OGC kernel release assets or akmods image) and run `sudo KERNEL_DEVEL_RPM=/path/to.rpm fte4800-bazzite rebuild` |
 | `insmod ... Key was rejected by service` / `Required key not available` | Key not enrolled: `sudo fte4800-bazzite mok-enroll`, reboot, finish MokManager |
+| systemd `insmod ... Permission denied`, AVC `module_load` on `var_lib_t` | Apply the updated SELinux policy and relabel modules (see below). Do not disable Secure Boot or SELinux. |
 | `Module loaded: NO` after update | `systemctl status fte4800-kmod-rebuild.service`, `journalctl -u fte4800-kmod-rebuild -b` |
 | No `/dev/focal_moh_spi` while module is loaded | `sudo dmesg \| grep -i focal` (ACPI/GPIO probe errors) |
 | `fprintd-list` shows no device | `journalctl -u fprintd -b`; `sudo fte4800-bazzite selinux-debug` |
 | `FT9368 not detected` / all-zero information response | Run the [Windows-style SPI probe](ft9368-windows-probe.md) before changing kernel or libfprint settings |
 | `undefined symbol` during install | Host fprintd is newer than the patched libfprint; set `LIBFPRINT_VERSION` to the host version (`rpm -q libfprint`) and rebase the patch |
 | SELinux denials | `sudo fte4800-bazzite selinux-debug`. For diagnosis only, `sudo fte4800-bazzite selinux-permissive on` makes just `fprintd_t` permissive; please report the logged denials so `fte4800.cil` can be extended, then turn it `off` again |
+
+### Repair boot-time loading on an existing installation
+
+If the kernel module is signed and loads manually but the systemd service
+gets `Permission denied`, inspect `sudo ausearch -m AVC,USER_AVC -ts recent -i`.
+An AVC denying `module_load` to a file labeled `var_lib_t` is a labeling
+problem, not an unenrolled signing key. From the updated checkout:
+
+```bash
+sudo semodule -i packaging/bazzite/fte4800.cil
+sudo install -m0644 packaging/bazzite/fte4800.cil \
+  /usr/local/src/focaltech-fte4800/packaging/bazzite/fte4800.cil
+sudo restorecon -RFv /var/lib/focaltech-fte4800/kmod
+ls -Z "/var/lib/focaltech-fte4800/kmod/$(uname -r)/focal_spi.ko"
+```
+
+The module should now be labeled `modules_object_t`. The policy's file-context
+rule is limited to the transport module in per-kernel subdirectories and
+the existing build command restores the label after each new build. No new
+module-load permissions or permissive SELinux domains are required.
 
 Verbose fprintd log (same sandbox and SELinux domain as normal use):
 

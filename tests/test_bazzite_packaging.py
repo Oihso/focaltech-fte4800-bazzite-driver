@@ -69,6 +69,25 @@ class BazzitePackagingTests(unittest.TestCase):
         self.assertIn("focal_spi.c /src/Makefile /src/protocol", text)
         self.assertIn("sign-file", text)
 
+    def test_module_context_is_narrow_and_applied_after_policy_install(self):
+        cil = (BAZZITE / "fte4800.cil").read_text()
+        pattern = re.search(r'\(filecon "([^"]+)" file \(system_u object_r modules_object_t ', cil).group(1)
+        self.assertIsNotNone(re.fullmatch(pattern, "/var/lib/focaltech-fte4800/kmod/7.3.9/focal_spi.ko"))
+        for path in (
+            "/var/lib/focaltech-fte4800/kmod/7.3.9/other.ko",
+            "/var/lib/focaltech-fte4800/kmod/focal_spi.ko",
+            "/var/lib/focaltech-fte4800/kmod/7.3.9/nested/focal_spi.ko",
+            "/var/lib/focaltech-fte4800/kmod/7.3.9/focal_spi.ko.bak",
+            "/var/lib/other/kmod/7.3.9/focal_spi.ko",
+        ):
+            self.assertIsNone(re.fullmatch(pattern, path), path)
+        self.assertNotRegex(cil, r'\(allow[^\n]*module_load')
+        script = SCRIPT.read_text()
+        install = script.split("install_system_files() {", 1)[1].split("cmd_load() {", 1)[0]
+        self.assertLess(install.index('semodule -i "${b}/fte4800.cil"'),
+                        install.index('restorecon -RF "${STATE}/kmod"'))
+        self.assertIn('restorecon -RF "${STATE}"', script.split("build_kmod() {", 1)[1].split("build_libfprint() {", 1)[0])
+
 
 if __name__ == "__main__":
     unittest.main()

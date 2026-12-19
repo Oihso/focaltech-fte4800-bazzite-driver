@@ -387,6 +387,11 @@ install_system_files() {
   if command -v semodule >/dev/null && selinuxenabled 2>/dev/null; then
     log "Loading SELinux policy module ${SELINUX_MODULE}"
     semodule -i "${b}/fte4800.cil"
+    # Fresh installation builds the signed module before installing policy.
+    # Apply the newly registered module context before the boot service starts.
+    if [[ -d ${STATE}/kmod ]]; then
+      restorecon -RF "${STATE}/kmod"
+    fi
   fi
 
   restorecon -RF "${UDEV_RULE}" "${UNIT_DIR}/fte4800-kmod.service" \
@@ -414,7 +419,7 @@ cmd_load() {
       fi
       return 0
     fi
-    insmod "${ko}" || die "insmod ${ko} failed (Secure Boot key not enrolled? see: dmesg | tail)"
+    insmod "${ko}" || die "insmod ${ko} failed (check Secure Boot/signature and SELinux AVCs: journalctl -k -b; ausearch -m AVC,USER_AVC -ts recent -i)"
   fi
   udevadm settle -t 10 || true
   [[ -e ${DEVNODE} ]] && restorecon -F "${DEVNODE}" 2>/dev/null || true
